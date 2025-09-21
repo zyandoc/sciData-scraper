@@ -54,12 +54,142 @@ PUBLISHED_IN_HINTS = re.compile(
 
 # ---------------- Data structures ----------------
 
+from typing import Dict  # you already import this
+
 @dataclass
 class ExtractionResult:
     article_url: str
-    original_link: Optional[str]
-    publisher_url: Optional[str]
+    paper_url: Optional[str]
     abstract: Optional[str]
+    tweets: Optional[List[Dict[str, str]]] = None
+
+# --- Twitter search via DuckDuckGo + LLM ranking -----------------
+from typing import Dict
+import os
+
+def _safe_import_ddgs():
+    # Prefer the new package name, fall back to old if user still has it
+    try:
+        from ddgs import DDGS  # new package
+        return DDGS
+    except Exception:
+        try:
+            from duckduckgo_search import DDGS  # legacy package
+            return DDGS
+        except Exception:
+            return None
+
+def twitter_candidates_duckduckgo(query: str, max_results: int = 40) -> List[Dict[str, str]]:
+    """
+    Uses ddgs (DuckDuckGo) to find tweets. Supports both x.com and twitter.com.
+    Returns only /status/ URLs (actual posts).
+    """
+    DDGS = _safe_import_ddgs()
+    if not DDGS:
+        return []
+
+    results = []
+    # ddgs 9.x
+    try:
+        with DDGS() as ddgs:
+            for r in ddgs.text(
+                keywords=query,
+                max_results=max_results,
+                region="us-en",
+                safesearch="Off",
+                timelimit=None,
+            ):
+                url = r.get("href") or r.get("url")
+                if not url:
+                    continue
+                u = url.lower()
+                if (("twitter.com" in u) or ("x.com" in u)) and "/status/" in u:
+                    results.append({
+                        "title": r.get("title") or "",
+                        "snippet": r.get("body") or r.get("snippet") or "",
+                        "url": url
+                    })
+    except TypeError:
+        # Older duckduckgo_search versions use positional args; try a simpler call
+        with DDGS() as ddgs:
+            for r in ddgs.text(query, max_results=max_results):
+                url = r.get("href") or r.get("url")
+                if not url:
+                    continue
+                u = url.lower()
+                if (("twitter.com" in u) or ("x.com" in u)) and "/status/" in u:
+                    results.append({
+                        "title": r.get("title") or "",
+                        "snippet": r.get("body") or r.get("snippet") or "",
+                        "url": url
+                    })
+
+    # de-dupe by URL
+    seen, uniq = set(), []
+    for it in results:
+        if it["url"] not in seen:
+            uniq.append(it)
+            seen.add(it["url"])
+    return uniq
+
+# ---- LLM filter/rank (OpenAI) -----------------------------------
+def rank_tweets_with_openai(paper_title: str, doi: Optional[str], article_url: str,
+                            candidates: List[Dict[str, str]], top_k: int = 8) -> List[Dict[str, str]]:
+    # If no key, just return first few
+    if not os.environ.get("OPENAI_API_KEY"):
+        return candidates[:top_k]
+
+    try:
+        from openai import OpenAI
+    except Exception:
+        return candidates[:top_k]
+
+    client = OpenAI()
+
+    # Compact the candidate list to keep tokens low
+    items = "\n".join([f"- {c['url']} :: {c.get('title','')} :: {c.get('snippet','')}" for c in candidates[:40]])
+
+    system = (
+        "You are a strict filter. From the list, return only URLs that are tweets clearly about the given paper or the news article about it. "
+        "Prefer tweets that mention the DOI, the exact paper title, the journal name, the ScienceAlert link, or the author(s). "
+        "Output a JSON list with objects: {url, reason}. No extra text."
+    )
+    user = f"""Paper title: {paper_title or 'UNKNOWN'}
+DOI: {doi or 'UNKNOWN'}
+Article: {article_url}
+Candidates:
+{items}
+Return top {top_k} most relevant, JSON only."""
+
+    resp = client.chat.completions.create(
+        model="gpt-4o-mini",
+        messages=[{"role":"system","content":system},{"role":"user","content":user}],
+        temperature=0.1,
+        response_format={ "type": "json_object" }  # forces JSON
+    )
+
+    content = resp.choices[0].message.content
+    try:
+        data = json.loads(content)
+        # Expect either {"items":[{url,reason}...]} or a bare list
+        if isinstance(data, dict) and "items" in data and isinstance(data["items"], list):
+            out = data["items"]
+        elif isinstance(data, list):
+            out = data
+        else:
+            out = []
+        # Map back to the candidate record so we always return url/title/snippet
+        by_url = {c["url"]: c for c in candidates}
+        ranked = []
+        for it in out:
+            url = it.get("url")
+            if url in by_url:
+                rec = dict(by_url[url])
+                rec["reason"] = it.get("reason") or ""
+                ranked.append(rec)
+        return ranked[:top_k] if ranked else candidates[:top_k]
+    except Exception:
+        return candidates[:top_k]
 
 # ---------------- Utilities ----------------
 
@@ -223,38 +353,29 @@ def find_article_body_links(soup: BeautifulSoup) -> List[Tag]:
             seen.add(href)
     return out
 
-def find_paper_link(article_url: str, ua: str = DEFAULT_UA, timeout: int = 30) -> Optional[str]:
+def find_paper_links_all(article_url: str, ua: str = DEFAULT_UA, timeout: int = 30, max_links: int = 12) -> list[str]:
     soup = fetch_html(article_url, ua=ua, timeout=timeout)
-    if "sciencealert.com" in urlparse(article_url).netloc:
-        link = find_sciencealert_published_link(article_url, soup)
-        if link:
-            return link
     anchors = find_article_body_links(soup)
-    candidates: List[Tuple[int, str, Tag]] = []
+    cands = []
     for a in anchors:
         href_raw = a.get("href")
         if not href_raw:
             continue
         href = urljoin(article_url, href_raw)
-        if is_internal_sciencealert(href):
-            if not PUBLISHED_IN_HINTS.search(a.parent.get_text(" ", strip=True) if a.parent else ""):
-                continue
-        score = 0
-        if is_academic_link(href):
-            score += 5
-        if a.parent and PUBLISHED_IN_HINTS.search(a.parent.get_text(" ", strip=True)):
-            score += 5
-        anchor_text = (a.get_text(strip=True) or "")
-        if len(anchor_text) <= 80 and re.match(r"^[A-Z][A-Za-z&\-\s]{2,}$", anchor_text):
-            score += 1
-        if any(bad in href for bad in ["facebook.com", "twitter.com", "x.com", "instagram.com", "youtube.com", "reddit.com"]):
-            score -= 10
-        if score > 0:
-            candidates.append((score, href, a))
-    if not candidates:
-        return None
-    candidates.sort(key=lambda x: (-x[0]))
-    return candidates[0][1]
+        host = urlparse(href).netloc.lower()
+        # skip socials/ad junk
+        if any(bad in host for bad in ["facebook.com","x.com","twitter.com","instagram.com","youtube.com","reddit.com"]):
+            continue
+        # keep DOI or academic domains
+        if is_doi_url(href) or is_academic_link(href):
+            cands.append(href)
+    # de-dupe, keep order
+    seen, uniq = set(), []
+    for u in cands:
+        if u not in seen:
+            uniq.append(u)
+            seen.add(u)
+    return uniq[:max_links]
 
 # ---------------- Abstract extraction (parsers) ----------------
 
@@ -366,6 +487,143 @@ def extract_jsonld_abstract(soup: BeautifulSoup) -> Optional[str]:
                 continue
     return None
 
+# ---------- Minimal metadata probe + LLM link judge ----------
+
+def quick_page_meta(url: str, referer: str | None = None, ua: str = DEFAULT_UA, timeout: int = 15) -> dict:
+    """
+    Cheap HEAD/GET to grab only the HTML head & JSON-LD for title/journal/doi.
+    Does NOT render JS. Returns a dict with best-effort fields.
+    """
+    info = {"url": url, "title": None, "journal": None, "doi": None, "ok": False}
+    try:
+        soup, final_url, status = fetch_html_and_final_url(url, referer=referer, ua=ua, timeout=timeout)
+        info["url"] = final_url
+        if status and status >= 400:
+            return info
+
+        # try a few meta tags
+        meta_pairs = [
+            ("meta", {"name": "citation_title"}, "title"),
+            ("meta", {"name": "dc.Title"}, "title"),
+            ("meta", {"property": "og:title"}, "title"),
+            ("meta", {"name": "citation_journal_title"}, "journal"),
+            ("meta", {"name": "dc.Source"}, "journal"),
+            ("meta", {"name": "citation_doi"}, "doi"),
+        ]
+        for tag, attrs, field in meta_pairs:
+            m = soup.find(tag, attrs=attrs)
+            if m and m.get("content"):
+                val = m["content"].strip()
+                if val:
+                    info[field] = val
+
+        # JSON-LD fallback
+        if not info["title"] or not info["journal"]:
+            for script in soup.find_all("script", type="application/ld+json"):
+                try:
+                    data = json.loads(script.string or "")
+                except Exception:
+                    continue
+                arr = data if isinstance(data, list) else [data]
+                for item in arr:
+                    if not isinstance(item, dict):
+                        continue
+                    if item.get("@type") in ("ScholarlyArticle", "Article"):
+                        if not info["title"]:
+                            info["title"] = (item.get("headline") or item.get("name") or "").strip() or info["title"]
+                        if not info["journal"]:
+                            pub = item.get("isPartOf") or {}
+                            if isinstance(pub, dict):
+                                info["journal"] = (pub.get("name") or "").strip() or info["journal"]
+                        if not info["doi"]:
+                            idv = (item.get("identifier") or "")
+                            if isinstance(idv, str) and idv.lower().startswith("10."):
+                                info["doi"] = idv
+                # stop early if good
+                if info["title"] and (info["journal"] or info["doi"]):
+                    break
+
+        info["ok"] = True
+    except Exception:
+        pass
+    return info
+
+
+def llm_choose_best_paper_link(article_title: str, article_url: str, candidates_meta: list[dict], top_n: int = 1) -> list[dict]:
+    """
+    Ask an LLM to choose the best candidate(s) that represent the actual research paper.
+    Returns a list of chosen candidate dicts (same structure as candidates_meta).
+    If no OPENAI_API_KEY, returns a simple heuristic ranking.
+    """
+    import os
+    key = os.environ.get("OPENAI_API_KEY")
+    if not key:
+        # fallback heuristic: prefer links with a DOI or journal meta, and non-doi publisher hosts
+        def score(m):
+            host = urlparse(m["url"]).netloc.lower()
+            s = 0
+            if m.get("doi"): s += 3
+            if m.get("journal"): s += 2
+            if "doi.org" not in host: s += 1
+            return s
+        ranked = sorted(candidates_meta, key=score, reverse=True)
+        return ranked[:top_n]
+
+    try:
+        from openai import OpenAI
+        client = OpenAI()
+    except Exception:
+        return candidates_meta[:top_n]
+
+    compact = []
+    for m in candidates_meta:
+        compact.append({
+            "url": m.get("url"),
+            "title": m.get("title"),
+            "journal": m.get("journal"),
+            "doi": m.get("doi"),
+        })
+
+    system = (
+        "You are selecting the correct research-paper landing page for the given news article. "
+        "Prefer a publisher or repository landing page (MDPI, Springer, Nature, ScienceDirect, Wiley, PLOS, arXiv, etc.). "
+        "DOI resolvers (doi.org) are OK only if no final publisher page exists. "
+        "Use title/journal/DOI cues to match. Output JSON with an 'items' array of the best URLs."
+    )
+    user = {
+        "article_title": article_title,
+        "article_url": article_url,
+        "candidates": compact
+    }
+
+    resp = client.chat.completions.create(
+        model="gpt-4o-mini",
+        temperature=0.0,
+        messages=[
+            {"role": "system", "content": system},
+            {"role": "user", "content": json.dumps(user)}
+        ],
+        response_format={"type": "json_object"}
+    )
+    try:
+        data = json.loads(resp.choices[0].message.content)
+        urls = []
+        if isinstance(data, dict):
+            # expect {"items": ["https://...","..."]}
+            urls = data.get("items") or data.get("urls") or []
+        elif isinstance(data, list):
+            urls = data
+        chosen = []
+        by_url = {m["url"]: m for m in candidates_meta}
+        for u in urls:
+            if u in by_url:
+                chosen.append(by_url[u])
+        if not chosen:
+            return candidates_meta[:top_n]
+        return chosen[:top_n]
+    except Exception:
+        return candidates_meta[:top_n]
+
 def extract_plos_elsevier_wiley_generic(soup: BeautifulSoup) -> Optional[str]:
     for selector in [
         "section#Abs1-content",
@@ -392,7 +650,7 @@ def extract_header_following(soup: BeautifulSoup) -> Optional[str]:
             while sib:
                 if isinstance(sib, Tag):
                     name = sib.name.lower()
-                    if name in ("h2", "h3", "h4", "section"):
+                    if name in ("h2", "h3", "h4",  "section"):
                         break
                     t = sib.get_text(" ", strip=True)
                     if stop_text.match(t):
@@ -600,10 +858,33 @@ def run(
     save_html: Optional[str] = None
 ) -> ExtractionResult:
     article_soup = fetch_html(article_url, ua=ua, timeout=timeout)
+    article_title = get_article_title_from_sciencealert(article_soup) or ""
 
-    original_link = find_paper_link(article_url, ua=ua, timeout=timeout)
-    final_publisher_url = original_link
-    abstract_text: Optional[str] = None
+    # (A) collect candidates
+    candidates = find_paper_links_all(article_url, ua=ua, timeout=timeout)
+    if not candidates:
+        # fallback to your old one (or straight to Crossref-by-title)
+        maybe = find_paper_link(article_url, ua=ua, timeout=timeout)
+        candidates = [maybe] if maybe else []
+
+    # (B) probe light metadata for each
+    cand_meta = [quick_page_meta(u, referer=article_url, ua=ua, timeout=timeout) for u in candidates]
+    cand_meta = [m for m in cand_meta if m.get("url")]  # keep only those we resolved
+
+    # (C) have LLM pick the best landing page (or heuristic fallback)
+    chosen = llm_choose_best_paper_link(article_title, article_url, cand_meta, top_n=1)
+    final_choice = chosen[0]["url"] if chosen else (candidates[0] if candidates else None)
+
+    final_publisher_url = final_choice
+    abstract_text = None
+
+    if final_publisher_url:
+        try:
+            abstract_text, final_publisher_url, _ = extract_abstract_via_requests_or_browser(
+                final_publisher_url, article_url, ua=ua, timeout=timeout, use_browser=use_browser, save_html=save_html
+            )
+        except requests.HTTPError:
+            pass
 
     if original_link:
         try:
@@ -626,11 +907,42 @@ def run(
         if resolved:
             final_publisher_url = resolved
 
+    # ---- Twitter search + LLM ranking ----
+    tweets: List[Dict[str, str]] = []
+    try:
+        soup = None
+        if final_publisher_url:
+            try:
+                soup, _, _ = fetch_html_and_final_url(final_publisher_url, referer=article_url, ua=ua, timeout=timeout)
+            except Exception:
+                pass
+
+        paper_title = get_paper_title(final_publisher_url, soup) if final_publisher_url else None
+        doi = extract_doi_from_url(final_publisher_url) if (final_publisher_url and is_doi_url(final_publisher_url)) else None
+
+        q_parts = [
+            "site:twitter.com OR site:x.com",
+            "status",  # ensure post pages
+        ]
+        if doi: q_parts.append(f"\"{doi}\"")
+        if paper_title: q_parts.append(f"\"{paper_title}\"")
+        if final_publisher_url: q_parts.append(f"\"{final_publisher_url}\"")
+        q_parts.append(f"\"{article_url}\"")
+        ddg_query = " ".join(q_parts)
+
+        try:
+            candidates = twitter_candidates_duckduckgo(ddg_query, max_results=40)
+            tweets = rank_tweets_with_openai(paper_title or "", doi, article_url, candidates, top_k=8)
+        except Exception:
+            tweets = []
+    except Exception:
+        tweets = []
+
     return ExtractionResult(
         article_url=article_url,
-        original_link=original_link,
-        publisher_url=final_publisher_url,
+        paper_url=final_publisher_url,
         abstract=abstract_text,
+        tweets=tweets,
     )
 
 # ---------------- CLI ----------------
@@ -673,9 +985,9 @@ def main():
 
     payload = {
         "article_url": result.article_url,
-        "original_link": result.original_link,   # as linked from ScienceAlert (may be a DOI)
-        "publisher_url": result.publisher_url,   # final resolved publisher landing page
+        "paper_url": result.paper_url,
         "abstract": result.abstract,
+        "tweets": result.tweets,
     }
     print(json.dumps(payload, ensure_ascii=False, indent=2))
 
